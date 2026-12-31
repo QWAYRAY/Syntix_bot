@@ -21,6 +21,8 @@ TG_FILE_URL = "https://api.telegram.org/file/bot" + TG_TOKEN
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 IMG_AI_URL = "https://image.pollinations.ai/prompt/"
+VIDEO_AI_URL = "https://gen.pollinations.ai/video/"
+VIDEO_AI_FALLBACK_URL = "https://video.pollinations.ai/prompt/"
 
 BASE_DIR = os.environ.get("STORAGE_DIR", "/tmp")
 os.makedirs(BASE_DIR, exist_ok=True)
@@ -212,10 +214,11 @@ def get_main_keyboard(chat_id):
     kb = [
         [{"text": "🧹 Очистить память"}, {"text": "🗑 Удалить всё"}],
         [{"text": inc}, {"text": "🎨 Нарисовать картинку"}],
-        [{"text": "🔊 Озвучить текст"}, {"text": "🎙 Выбор голоса"}],
-        [{"text": "📏 Режим ответа"}, {"text": "📁 Создать файл"}],
-        [{"text": "🏷 Теги <>"}, {"text": "💾 Сохранить чат"}],
-        [{"text": "🆔 Мой код"}, {"text": "ℹ️ Помощь и команды"}]
+        [{"text": "🎬 Создать видео"}, {"text": "🔊 Озвучить текст"}],
+        [{"text": "🎙 Выбор голоса"}, {"text": "📏 Режим ответа"}],
+        [{"text": "📁 Создать файл"}, {"text": "🏷 Теги <>"}],
+        [{"text": "💾 Сохранить чат"}, {"text": "🆔 Мой код"}],
+        [{"text": "ℹ️ Помощь и команды"}]
     ]
     if is_owner(chat_id):
         kb.insert(5, [{"text": "📋 Список чатов"}, {"text": "📤 Сохранить все чаты"}])
@@ -321,9 +324,14 @@ def get_system_prompt(chat_id, mode_override=None, user_prompt=""):
         if has_cyrillic(user_prompt) else
         "Отвечай строго на языке последнего сообщения пользователя, не смешивай языки. "
     )
+    video_rule = (
+        "Если пользователь спрашивает про генерацию видео или просит сделать видео — обязательно предупреди, "
+        "что генерация видео может занять несколько минут (обычно 1–3 минуты), и для этого нужно добавить тег <video>. "
+    )
     return (
         "Ты — Syntix, хамелеон в общении и крутой программист. " + lang_rule +
         "Копируй тон и сленг собеседника, но без смены языка. " + length_rule +
+        video_rule +
         "Если просят написать код, обязательно оформляй его в блок тройных кавычек ```язык ... ```."
     )
 
@@ -560,20 +568,106 @@ def send_image(chat_id, prompt, style_suffix=""):
     except Exception as e:
         send_msg(chat_id, f"Ошибка фото: {e}", reply_markup=get_main_keyboard(chat_id))
 
+# ========== ГЕНЕРАЦИЯ ВИДЕО ==========
+def send_video(chat_id, prompt, model="wan-2.2-fast", duration=4):
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        send_msg(chat_id, "🎬 Напиши, какое видео сгенерировать (промпт).", reply_markup=get_main_keyboard(chat_id))
+        return
+
+    # Сразу предупреждаем пользователя, что видео может генерироваться несколько минут
+    send_msg(
+        chat_id,
+        f"🎬 Запускаю генерацию видео:\n«{clean_prompt}»\n\n"
+        "⏳ Внимание: генерация видео может занять несколько минут (обычно 1–3 минуты). "
+        "Пожалуйста, подожди — как только ролик будет готов, я сразу пришлю его в этот чат!",
+        reply_markup=get_main_keyboard(chat_id)
+    )
+    tg_post("sendChatAction", {"chat_id": chat_id, "action": "upload_video"}, timeout=(3, 8))
+
+    encoded = urllib.parse.quote(clean_prompt)
+    urls = [
+        f"{VIDEO_AI_URL}{encoded}?model={model}&duration={duration}&aspectRatio=16:9",
+        f"{VIDEO_AI_FALLBACK_URL}{encoded}?model={model}",
+    ]
+
+    video_bytes = None
+    last_status = None
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=(10, 240))
+            last_status = r.status_code
+            ct = (r.headers.get("Content-Type") or "").lower()
+            if r.status_code == 200:
+                if "video" in ct or "octet-stream" in ct:
+                    if len(r.content) > 2000:
+                        video_bytes = r.content
+                        break
+                elif "json" in ct:
+                    data = r.json()
+                    vurl = data.get("url") or data.get("video_url") or (data.get("data", {}) or {}).get("url")
+                    if vurl:
+                        vr = requests.get(vurl, timeout=(10, 240))
+                        if vr.status_code == 200 and len(vr.content) > 2000:
+                            video_bytes = vr.content
+                            break
+        except requests.exceptions.Timeout:
+            last_status = "timeout"
+        except Exception as e:
+            last_status = str(e)
+
+    if not video_bytes:
+        send_msg(
+            chat_id,
+            f"⚠️ Не удалось сгенерировать видео (статус: {last_status}).\n"
+            "Попробуй ещё раз чуть позже или упрости промпт.",
+            reply_markup=get_main_keyboard(chat_id)
+        )
+        return
+
+    # Пытаемся отправить как видео
+    res = tg_post(
+        "sendVideo",
+        {"chat_id": chat_id, "caption": f"🎬 Видео готово!\nПромпт: {clean_prompt}"},
+        files={"video": ("video.mp4", video_bytes)},
+        timeout=(10, 90)
+    )
+    if res.get("ok"):
+        track_message(chat_id, res.get("result", {}).get("message_id"))
+        return
+
+    # Фолбэк — отправляем как документ (если Telegram не принял видеоформат)
+    res2 = tg_post(
+        "sendDocument",
+        {"chat_id": chat_id, "caption": f"🎬 Видео готово (отправлено файлом)!\nПромпт: {clean_prompt}"},
+        files={"document": ("video.mp4", video_bytes)},
+        timeout=(10, 90)
+    )
+    if res2.get("ok"):
+        track_message(chat_id, res2.get("result", {}).get("message_id"))
+    else:
+        send_msg(chat_id, "⚠️ Видео сгенерировано, но не удалось отправить в Telegram.", reply_markup=get_main_keyboard(chat_id))
+
 # ========== ТЕКСТЫ ==========
 TAGS_TEXT = (
     "🏷 **Теги Syntix:**\n\n"
     "`<voice>` — озвучить ответ\n"
     "`<k>` — кратко\n"
     "`<n>` — подробно\n"
-    "`<file form=py>` — создать файл (`py`, `js`, `html`, `txt`, `md`, `json`...)\n\n"
-    "Пример: `Напиши сортировку <file form=py> <k>`"
+    "`<file form=py>` — создать файл (`py`, `js`, `html`, `txt`, `md`, `json`...)\n"
+    "`<video>` — сгенерировать видео по запросу\n\n"
+    "**Примеры:**\n"
+    "• `Напиши сортировку <file form=py> <k>`\n"
+    "• `Кот танцует на столе <video>`\n\n"
+    "⚠️ Генерация видео может занять несколько минут (обычно 1–3 минуты)."
 )
 
 HELP_TEXT = (
     "🚀 **Syntix:**\n\n"
     "• Текст и фото → Groq AI\n"
     "• `<voice>`, `<k>`, `<n>`, `<file form=py>`\n"
+    "• `<video>` или `/video промпт` — генерация видео\n"
+    "  ⏳ Генерация видео может занять несколько минут (обычно 1–3 мин)\n"
     "• 💾 Сохранить чат, 🆔 Мой код, 🕶 Инкогнито\n"
     "• `/status` — проверить состояние бота"
 )
@@ -635,7 +729,8 @@ def handle_message(msg):
             extra = f"\n\n👑 Ты владелец Syntix (id {chat_id})." if became_owner else ""
             send_msg(chat_id,
                      f"Йоу! Я Syntix. Твой код: `{code}`{extra}\n"
-                     "Теги: `<voice>` `<k>` `<n>` `<file form=py>`.\n"
+                     "Теги: `<voice>` `<k>` `<n>` `<file form=py>` `<video>`.\n"
+                     "🎬 Видео можно сделать кнопкой или тегом `<video>` (займёт несколько минут).\n"
                      "Напиши `/status` для проверки бота.",
                      parse_mode="Markdown", reply_markup=get_main_keyboard(chat_id))
         elif text in ("/help", "ℹ️ Помощь и команды"):
@@ -687,7 +782,15 @@ def handle_message(msg):
             send_msg(chat_id, "Выбери голос:", reply_markup=kb)
         elif text in ("/img", "🎨 Нарисовать картинку"):
             user_state[chat_id] = "wait_image_prompt"
-            send_msg(chat_id, "🎨 Напиши промпт:", reply_markup=get_main_keyboard(chat_id))
+            send_msg(chat_id, "🎨 Напиши промпт для картинки:", reply_markup=get_main_keyboard(chat_id))
+        elif text in ("/video", "🎬 Создать видео"):
+            user_state[chat_id] = "wait_video_prompt"
+            send_msg(
+                chat_id,
+                "🎬 Напиши промпт для видео (например: «кот в космосе, неон, кино»).\n"
+                "⏳ Учти: генерация видео может занять несколько минут (обычно 1–3 мин).",
+                reply_markup=get_main_keyboard(chat_id)
+            )
         elif text == "🔊 Озвучить текст":
             user_state[chat_id] = "wait_voice_text"
             send_msg(chat_id, "🔊 Пришли текст:", reply_markup=get_main_keyboard(chat_id))
@@ -700,6 +803,8 @@ def handle_message(msg):
             send_image(chat_id, text[5:].strip())
         elif text.startswith("/voice "):
             send_voice(chat_id, text[7:].strip())
+        elif text.startswith("/video "):
+            send_video(chat_id, text[7:].strip())
         elif user_state.get(chat_id) == "wait_delete_confirm":
             if text == "✅ Да, удалить всё":
                 delete_all_messages(chat_id)
@@ -731,6 +836,9 @@ def handle_message(msg):
                 send_image(chat_id, prompt, IMAGE_STYLES[text])
             else:
                 send_msg(chat_id, "Отмена.", reply_markup=get_main_keyboard(chat_id))
+        elif user_state.get(chat_id) == "wait_video_prompt":
+            user_state.pop(chat_id, None)
+            send_video(chat_id, text)
         elif user_state.get(chat_id) == "wait_voice_text":
             user_state.pop(chat_id, None)
             send_voice(chat_id, text)
@@ -750,7 +858,8 @@ def handle_message(msg):
         else:
             tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=(3, 8))
             want_voice = "<voice>" in text
-            clean = text.replace("<voice>", "")
+            want_video = "<video>" in text
+            clean = text.replace("<voice>", "").replace("<video>", "")
             mode_override = None
             if "<k>" in clean:
                 mode_override = False
@@ -763,7 +872,18 @@ def handle_message(msg):
             if m:
                 want_file = m.group(1).lower()
                 clean = re.sub(r"<file\s+form=[a-zA-Z0-9]+>", "", clean)
-            clean = clean.strip() or "Расскажи что-нибудь интересное."
+            clean = clean.strip()
+
+            if want_video:
+                if not clean:
+                    send_msg(chat_id, "🎬 Напиши промпт для видео после тега `<video>` или без него.", reply_markup=get_main_keyboard(chat_id))
+                else:
+                    send_video(chat_id, clean)
+                return
+
+            if not clean:
+                clean = "Расскажи что-нибудь интересное."
+
             answer = ask_ai(chat_id, clean, mode_override=mode_override)
             if want_file:
                 if is_ai_error(answer):
