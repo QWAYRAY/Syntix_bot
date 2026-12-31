@@ -81,7 +81,7 @@ def fetch_groq_models(force=False):
             bad_kw = ("whisper", "tts", "guard", "playai", "embed", "rerank")
             vision = [m for m in ids if any(k in m.lower() for k in vision_kw) and not any(b in m.lower() for b in bad_kw)]
             text = [m for m in ids if not any(k in m.lower() for k in vision_kw) and not any(b in m.lower() for b in bad_kw)]
-            pref_text = ["openai/gpt-oss-120b", "openai/gpt-20b", "qwen/qwen3-32b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+            pref_text = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3-32b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
             pref_vision = ["meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct", "qwen/qwen2.5-vl-32b-instruct"]
             ordered_text = [m for m in pref_text if m in text] + [m for m in text if m not in pref_text]
             ordered_vision = [m for m in pref_vision if m in vision] + [m for m in vision if m not in pref_vision]
@@ -353,7 +353,6 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
     if not models:
         models = ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"] if not image_b64 else ["meta-llama/llama-4-scout-17b-16e-instruct"]
 
-    # Пробуем максимум 2 модели, чтобы не зависать на минуты
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     last_err = ""
     for model in models[:2]:
@@ -836,7 +835,6 @@ def watchdog():
                 print("[watchdog] запуск/перезапуск run_bot_loop...", flush=True)
                 _bot_thread = threading.Thread(target=run_bot_loop, daemon=True)
                 _bot_thread.start()
-            # Если поллинг молчит дольше 90 сек — тоже перезапускаем поток
             elif BOT_STATUS["last_poll"] and time.time() - BOT_STATUS["last_poll"] > 90:
                 print("[watchdog] поллинг завис >90с, перезапуск...", flush=True)
                 _bot_thread = threading.Thread(target=run_bot_loop, daemon=True)
@@ -877,7 +875,6 @@ def health():
     }), 200 if alive else 500
 
 if __name__ == "__main__":
-    global _bot_thread
     _bot_thread = threading.Thread(target=run_bot_loop, daemon=True)
     _bot_thread.start()
     threading.Thread(target=watchdog, daemon=True).start()
