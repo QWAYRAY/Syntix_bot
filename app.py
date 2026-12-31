@@ -11,16 +11,20 @@ import requests
 from flask import Flask
 
 # ========== НАСТРОЙКИ ==========
-# Если переменные окружения не заданы на Render — используются эти значения по умолчанию
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "9263787328:AAErvw_GelM74-wldznb76XqgJcfTx-DI4A").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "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").strip()
 
 TG_URL = "https://api.telegram.org/bot" + TG_TOKEN
 TG_FILE_URL = "https://api.telegram.org/file/bot" + TG_TOKEN
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 IMG_AI_URL = "https://image.pollinations.ai/prompt/"
 
 BASE_DIR = os.environ.get("STORAGE_DIR", "/tmp")
+try:
+    os.makedirs(BASE_DIR, exist_ok=True)
+except Exception:
+    pass
 STORAGE_FILE = os.path.join(BASE_DIR, "chats_storage.json")
 
 # ========== ДАННЫЕ ==========
@@ -55,6 +59,65 @@ IMAGE_STYLES = {
     "👾 Пиксель-арт": ", pixel art, 16-bit retro game aesthetic, sharp pixels",
     "🌃 Киберпанк": ", cyberpunk neon aesthetic, dark futuristic city, glowing lights"
 }
+
+# ========== ДИНАМИЧЕСКИЙ ВЫБОР МОДЕЛЕЙ GROQ ==========
+_groq_models_cache = {"ts": 0.0, "vision": [], "text": [], "all": []}
+
+def fetch_groq_models(force=False):
+    now = time.time()
+    if not force and now - _groq_models_cache["ts"] < 3600 and _groq_models_cache["all"]:
+        return _groq_models_cache
+
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+    try:
+        r = requests.get(GROQ_MODELS_URL, headers=headers, timeout=20)
+        if r.status_code == 200:
+            data = r.json()
+            items = data.get("data", [])
+            ids = [m.get("id") for m in items if isinstance(m, dict) and m.get("id")]
+            vision_kw = ("vision", "scout", "maverick", "vl", "qwen", "llava", "pixtral")
+            bad_kw = ("whisper", "tts", "guard", "playai", "embed", "rerank")
+            vision = [mid for mid in ids if any(k in mid.lower() for k in vision_kw) and not any(b in mid.lower() for b in bad_kw)]
+            text = [mid for mid in ids if not any(k in mid.lower() for k in vision_kw) and not any(b in mid.lower() for b in bad_kw)]
+
+            # Приоритеты
+            preferred_text = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it", "deepseek-r1-distill-llama-70b"]
+            ordered_text = [m for m in preferred_text if m in text] + [m for m in text if m not in preferred_text]
+
+            preferred_vision = [
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "meta-llama/llama-4-maverick-17b-128e-instruct",
+                "qwen/qwen2.5-vl-32b-instruct",
+                "llama-3.2-11b-vision-preview",
+                "llama-3.2-90b-vision-preview",
+            ]
+            ordered_vision = [m for m in preferred_vision if m in vision] + [m for m in vision if m not in preferred_vision]
+
+            _groq_models_cache.update({
+                "ts": now,
+                "all": ids,
+                "text": ordered_text,
+                "vision": ordered_vision
+            })
+            print(f"[groq] models loaded: text={ordered_text[:3]}, vision={ordered_vision[:3]}")
+            return _groq_models_cache
+        else:
+            print(f"[groq] models fetch error {r.status_code}: {r.text[:200]}")
+    except Exception as e:
+        print(f"[groq] models fetch exception: {e}")
+
+    # Фолбэк, если список получить не удалось
+    _groq_models_cache.update({
+        "ts": now,
+        "all": [],
+        "text": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        "vision": [
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+            "qwen/qwen2.5-vl-32b-instruct"
+        ]
+    })
+    return _groq_models_cache
 
 # ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
 def make_user_code(chat_id, username):
@@ -277,16 +340,23 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
     sys_prompt = get_system_prompt(chat_id, mode_override, prompt)
     messages = [{"role": "system", "content": sys_prompt}] + history_msgs
 
+    models_info = fetch_groq_models()
     if image_b64:
-        models = [
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-        ]
+        models = list(models_info.get("vision") or [])
     else:
-        models = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-        ]
+        models = list(models_info.get("text") or [])
+
+    if not models:
+        # Если список не пришёл — базовый фолбэк
+        if image_b64:
+            models = [
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "meta-llama/llama-4-maverick-17b-128e-instruct",
+                "qwen/qwen2.5-vl-32b-instruct",
+                "llama-3.2-11b-vision-preview"
+            ]
+        else:
+            models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
 
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
@@ -294,7 +364,9 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
     }
 
     last_err = None
+    tried = []
     for model in models:
+        tried.append(model)
         payload = {
             "model": model,
             "messages": messages,
@@ -312,10 +384,23 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
                     return answer.strip()
             else:
                 last_err = f"Ошибка Groq ({resp.status_code}): {resp.text[:200]}"
+                # 404/400 — модель удалена/недоступна, пробуем следующую
+                if resp.status_code in (400, 404):
+                    continue
                 if resp.status_code in (401, 403):
+                    break
+                if resp.status_code == 429:
                     break
         except Exception as e:
             last_err = f"Ошибка сети: {e}"
+
+    if image_b64 and tried:
+        avail = models_info.get("all") or []
+        return (
+            "⚠️ Ни одна Vision-модель Groq не сработала (возможно, доступ к ним закрыт).\n"
+            f"Пробовал: {', '.join(tried[:4])}\n"
+            + (f"Доступные модели: {', '.join(avail[:8])}" if avail else "")
+        )
 
     if last_err and "429" in last_err:
         return "⚠️ Лимит Groq (429). Подожди 10–20 секунд и повтори."
@@ -643,7 +728,8 @@ def send_image(chat_id, prompt, style_suffix=""):
     url = f"{IMG_AI_URL}{encoded}?width=1024&height=1024&seed={int(time.time())}&model=flux&nologo=true"
     try:
         r = requests.get(url, timeout=45)
-        if r.status_code == 200:
+        ct = (r.headers.get("Content-Type") or "").lower()
+        if r.status_code == 200 and "image" in ct:
             res = requests.post(
                 f"{TG_URL}/sendPhoto",
                 data={
@@ -693,7 +779,7 @@ HELP_TEXT = (
     "11. **Инкогнито:** кнопка 🕶 или `/incognito`.\n"
     "12. **Удалить всё:** кнопка 🗑 или `/deleteall`.\n\n"
     "👑 **Владелец** (первый `/start`) дополнительно видит «📋 Список чатов» и «📤 Сохранить все чаты».\n\n"
-    "🤖 **ИИ:** Groq (Llama 3.3 70B + Llama 4 Scout для фото), бесплатно.\n\n"
+    "🤖 **ИИ:** Groq (текст + Vision), динамический выбор доступных моделей.\n\n"
     "💡 Все файлы приходят как вложение. Чтобы сохранить на устройство — тапни файл → **«Сохранить в Файлы»** (iOS) / **«Сохранить как»** (ПК).\n\n"
     f"💾 Локальная база: `{STORAGE_FILE}`"
 )
@@ -702,6 +788,7 @@ HELP_TEXT = (
 def run_bot():
     global OWNER_ID
     load_storage()
+    fetch_groq_models(force=True)
     print(f"✅ Syntix (Groq) запущен! Владелец: {OWNER_ID or 'не задан'}")
     offset = 0
     while True:
@@ -797,7 +884,7 @@ def run_bot():
                                  f"Йоу! Я Syntix. Твой персональный код: `{code}`{extra}\n\n"
                                  "У тебя своя история и свой файл — 💾 «Сохранить чат» пришлёт .txt сразу, без подтверждений.\n"
                                  "Теги: `<voice>` `<k>` `<n>` `<file form=py>`.\n"
-                                 "🤖 ИИ: Groq (Llama 3.3 70B), бесплатно.\n"
+                                 "🤖 ИИ: Groq (модели подбираются автоматически), бесплатно.\n"
                                  "Кнопки ниже 👇",
                                  parse_mode="Markdown", reply_markup=get_main_keyboard(chat_id))
                     elif text in ("/help", "ℹ️ Помощь и команды"):
@@ -996,7 +1083,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def index():
-    return "Syntix bot is running (Groq)"
+    return "Syntix bot is running (Groq dynamic models)"
 
 @app.route("/health")
 def health():
