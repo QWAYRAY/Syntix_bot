@@ -1,16 +1,18 @@
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import traceback
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 import requests
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request, Response, send_from_directory, stream_with_context
 
 # ========== НАСТРОЙКИ ==========
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "9263787328:AAErvw_GelM74-wldznb76XqgJcfTx-DI4A").strip()
@@ -21,14 +23,21 @@ TG_FILE_URL = "https://api.telegram.org/file/bot" + TG_TOKEN
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 IMG_AI_URL = "https://image.pollinations.ai/prompt/"
-VIDEO_AI_URL = "https://gen.pollinations.ai/video/"
-VIDEO_AI_FALLBACK_URL = "https://video.pollinations.ai/prompt/"
+VIDEO_GATEWAY = "https://sharktide-lightning.hf.space"
+
+RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "").strip()
+if not WEBAPP_URL and RENDER_URL:
+    WEBAPP_URL = RENDER_URL + "/app"
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+WEBAPP_DIR = os.path.join(APP_DIR, "webapp")
 
 BASE_DIR = os.environ.get("STORAGE_DIR", "/tmp")
 os.makedirs(BASE_DIR, exist_ok=True)
 STORAGE_FILE = os.path.join(BASE_DIR, "chats_storage.json")
 
-# ========== ДАННЫЕ И СОСТОЯНИЕ ==========
+# ========== ДАННЫЕ ==========
 OWNER_ID = 0
 user_memory = {}
 user_state = {}
@@ -37,6 +46,8 @@ user_detail_mode = {}
 user_incognito = {}
 user_msg_ids = {}
 chat_meta = {}
+video_tokens = {}
+VIDEO_TOKENS_LOCK = threading.Lock()
 
 MAX_HISTORY = 16
 MAX_DOC_CHARS = 6000
@@ -45,11 +56,7 @@ MAX_TOTAL_CHARS = 11000
 MAX_TRACKED_MSGS = 200
 STORAGE_LOCK = threading.RLock()
 
-BOT_STATUS = {
-    "last_poll": 0,
-    "last_error": "",
-    "started": time.time(),
-}
+BOT_STATUS = {"last_poll": 0, "last_error": "", "started": time.time()}
 
 VOICE_PROFILES = {
     "ru": {"label": "🇷🇺 Русский диктор", "tl": "ru", "slow": False},
@@ -93,10 +100,8 @@ def fetch_groq_models(force=False):
         print(f"[groq] models HTTP {r.status_code}: {r.text[:150]}", flush=True)
     except Exception as e:
         print(f"[groq] models error: {e}", flush=True)
-
     _models_cache.update({
-        "ts": now,
-        "all": [],
+        "ts": now, "all": [],
         "text": ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
         "vision": ["meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"]
     })
@@ -144,11 +149,8 @@ def load_storage():
                 if ch.get("incognito"):
                     user_incognito[cid] = ch["incognito"]
                 chat_meta[cid] = {
-                    "username": ch.get("username"),
-                    "first_name": ch.get("first_name"),
-                    "last_seen": ch.get("last_seen"),
-                    "count": ch.get("count", 0),
-                    "code": ch.get("code"),
+                    "username": ch.get("username"), "first_name": ch.get("first_name"),
+                    "last_seen": ch.get("last_seen"), "count": ch.get("count", 0), "code": ch.get("code"),
                 }
         print(f"[storage] loaded {len(chat_meta)} chats, owner={OWNER_ID}", flush=True)
     except Exception as e:
@@ -161,15 +163,10 @@ def save_storage():
         for cid in all_cids:
             meta = chat_meta.get(cid, {})
             data[str(cid)] = {
-                "history": user_memory.get(cid, []),
-                "voice": user_voice.get(cid),
-                "detail_mode": user_detail_mode.get(cid, False),
-                "incognito": user_incognito.get(cid, False),
-                "username": meta.get("username"),
-                "first_name": meta.get("first_name"),
-                "last_seen": meta.get("last_seen"),
-                "count": meta.get("count", 0),
-                "code": meta.get("code"),
+                "history": user_memory.get(cid, []), "voice": user_voice.get(cid),
+                "detail_mode": user_detail_mode.get(cid, False), "incognito": user_incognito.get(cid, False),
+                "username": meta.get("username"), "first_name": meta.get("first_name"),
+                "last_seen": meta.get("last_seen"), "count": meta.get("count", 0), "code": meta.get("code"),
             }
         try:
             with open(STORAGE_FILE, "w", encoding="utf-8") as f:
@@ -218,13 +215,13 @@ def get_main_keyboard(chat_id):
         [{"text": "🎙 Выбор голоса"}, {"text": "📏 Режим ответа"}],
         [{"text": "📁 Создать файл"}, {"text": "🏷 Теги <>"}],
         [{"text": "💾 Сохранить чат"}, {"text": "🆔 Мой код"}],
-        [{"text": "ℹ️ Помощь и команды"}]
+        [{"text": "🌐 Приложение"}, {"text": "ℹ️ Помощь и команды"}]
     ]
     if is_owner(chat_id):
         kb.insert(5, [{"text": "📋 Список чатов"}, {"text": "📤 Сохранить все чаты"}])
     return {"keyboard": kb, "resize_keyboard": True}
 
-# ========== TELEGRAM API (ВСЕГДА С ТАЙМАУТАМИ) ==========
+# ========== TELEGRAM API ==========
 def tg_post(method, payload, timeout=(5, 15), files=None):
     try:
         if files:
@@ -281,6 +278,27 @@ def is_ai_error(s):
         return True
     return s.strip()[:80].startswith(("Ошибка", "⚠️", "[STT"))
 
+def parse_tags(text):
+    flags = {"voice": False, "video": False, "mode": None, "file": None}
+    clean = text or ""
+    if "<voice>" in clean:
+        flags["voice"] = True
+        clean = clean.replace("<voice>", "")
+    if "<video>" in clean:
+        flags["video"] = True
+        clean = clean.replace("<video>", "")
+    if "<k>" in clean:
+        flags["mode"] = False
+        clean = clean.replace("<k>", "")
+    elif "<n>" in clean:
+        flags["mode"] = True
+        clean = clean.replace("<n>", "")
+    m = re.search(r"<file\s+form=([a-zA-Z0-9]+)>", clean)
+    if m:
+        flags["file"] = m.group(1).lower()
+        clean = re.sub(r"<file\s+form=[a-zA-Z0-9]+>", "", clean)
+    return clean.strip(), flags
+
 def compact_content(content, max_chars=MAX_MSG_CHARS):
     if isinstance(content, list):
         out = []
@@ -330,8 +348,7 @@ def get_system_prompt(chat_id, mode_override=None, user_prompt=""):
     )
     return (
         "Ты — Syntix, хамелеон в общении и крутой программист. " + lang_rule +
-        "Копируй тон и сленг собеседника, но без смены языка. " + length_rule +
-        video_rule +
+        "Копируй тон и сленг собеседника, но без смены языка. " + length_rule + video_rule +
         "Если просят написать код, обязательно оформляй его в блок тройных кавычек ```язык ... ```."
     )
 
@@ -345,7 +362,6 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
         ]
     else:
         user_content = prompt
-
     if incognito:
         history_msgs = [{"role": "user", "content": user_content}]
     else:
@@ -354,13 +370,11 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
         user_memory[chat_id].append({"role": "user", "content": user_content})
         user_memory[chat_id] = user_memory[chat_id][-MAX_HISTORY:]
         history_msgs = build_compact_history(chat_id)
-
     messages = [{"role": "system", "content": get_system_prompt(chat_id, mode_override, prompt)}] + history_msgs
     info = fetch_groq_models()
     models = list(info["vision"] if image_b64 else info["text"])
     if not models:
         models = ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"] if not image_b64 else ["meta-llama/llama-4-scout-17b-16e-instruct"]
-
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     last_err = ""
     for model in models[:2]:
@@ -385,7 +399,67 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
             last_err = f"Ошибка сети Groq: {e}"
     return last_err or "⚠️ Groq не ответил."
 
-# ========== ОТПРАВКА КОНТЕНТА ==========
+# ========== ГЕНЕРАЦИЯ КОНТЕНТА ==========
+def generate_image_bytes(prompt, style_suffix=""):
+    encoded = urllib.parse.quote(prompt + style_suffix)
+    url = f"{IMG_AI_URL}{encoded}?width=1024&height=1024&seed={int(time.time())}&model=flux&nologo=true"
+    try:
+        r = requests.get(url, timeout=(5, 45))
+        ct = (r.headers.get("Content-Type") or "").lower()
+        if r.status_code == 200 and "image" in ct:
+            return r.content, None
+        return None, f"HTTP {r.status_code}"
+    except Exception as e:
+        return None, str(e)
+
+def generate_voice_bytes(chat_id, text):
+    try:
+        clean = re.sub(r"```[\s\S]*?```", " код в сообщении ", text)
+        clean = re.sub(r"[*`#_]", "", clean).strip() or "Готово!"
+        profile = VOICE_PROFILES.get(user_voice.get(chat_id, "ru"), VOICE_PROFILES["ru"])
+        tl = profile["tl"]
+        if user_voice.get(chat_id, "ru") == "ru" and not has_cyrillic(clean):
+            tl = "en"
+        words = clean.split()
+        chunks, cur = [], ""
+        for w in words:
+            if len(cur) + len(w) + 1 <= 180:
+                cur = f"{cur} {w}".strip()
+            else:
+                if cur:
+                    chunks.append(cur)
+                cur = w
+        if cur:
+            chunks.append(cur)
+        audio = bytearray()
+        for ch in chunks[:10]:
+            r = requests.get("https://translate.google.com/translate_tts",
+                             params={"ie": "UTF-8", "q": ch, "tl": tl, "client": "tw-ob",
+                                     "ttsspeed": "0.24" if profile["slow"] else "1"},
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=(5, 15))
+            if r.status_code == 200:
+                audio.extend(r.content)
+        return bytes(audio) if audio else None
+    except Exception:
+        return None
+
+def generate_video_url(prompt):
+    payload = {"model": "wan-fast", "prompt": prompt, "duration": 4, "aspect_ratio": "16:9"}
+    try:
+        resp = requests.post(f"{VIDEO_GATEWAY}/gen/videos/generations", json=payload, timeout=(10, 300))
+        if resp.status_code not in (200, 201, 202):
+            return None, f"HTTP {resp.status_code}"
+        data = resp.json()
+        url = data.get("url") or data.get("video_url") or (data.get("data") or {}).get("url")
+        if not url and data.get("id"):
+            url = f"{VIDEO_GATEWAY}/gen/videos/{data['id']}/content"
+        if not url:
+            return None, "no url"
+        return url, None
+    except Exception as e:
+        return None, str(e)
+
+# ========== ОТПРАВКА В TELEGRAM ==========
 def send_as_file(chat_id, content, ext):
     if is_ai_error(content):
         send_msg(chat_id, content, reply_markup=get_main_keyboard(chat_id))
@@ -418,6 +492,17 @@ def _history_to_text(history):
             content = " ".join(parts)
         lines.append(f"--- [{i}] {role} ---\n{content}\n")
     return "\n".join(lines)
+
+def content_to_text(c):
+    if isinstance(c, list):
+        parts = []
+        for item in c:
+            if item.get("type") == "text":
+                parts.append(item.get("text", ""))
+            elif item.get("type") == "image_url":
+                parts.append("[ИЗОБРАЖЕНИЕ]")
+        return " ".join(parts)
+    return str(c)
 
 def export_history(chat_id):
     history = user_memory.get(chat_id, [])
@@ -477,39 +562,14 @@ def send_voice(chat_id, text):
     if is_ai_error(text):
         return
     tg_post("sendChatAction", {"chat_id": chat_id, "action": "record_voice"}, timeout=(3, 8))
-    try:
-        clean = re.sub(r"```[\s\S]*?```", " код в сообщении ", text)
-        clean = re.sub(r"[*`#_]", "", clean).strip() or "Готово!"
-        profile = VOICE_PROFILES.get(user_voice.get(chat_id, "ru"), VOICE_PROFILES["ru"])
-        tl = profile["tl"]
-        if user_voice.get(chat_id, "ru") == "ru" and not has_cyrillic(clean):
-            tl = "en"
-        words = clean.split()
-        chunks, cur = [], ""
-        for w in words:
-            if len(cur) + len(w) + 1 <= 180:
-                cur = f"{cur} {w}".strip()
-            else:
-                if cur:
-                    chunks.append(cur)
-                cur = w
-        if cur:
-            chunks.append(cur)
-        audio = bytearray()
-        for ch in chunks[:10]:
-            r = requests.get("https://translate.google.com/translate_tts",
-                             params={"ie": "UTF-8", "q": ch, "tl": tl, "client": "tw-ob",
-                                     "ttsspeed": "0.24" if profile["slow"] else "1"},
-                             headers={"User-Agent": "Mozilla/5.0"}, timeout=(5, 15))
-            if r.status_code == 200:
-                audio.extend(r.content)
-        if audio:
-            res = tg_post("sendVoice", {"chat_id": chat_id},
-                          files={"voice": ("voice.mp3", bytes(audio))}, timeout=(5, 30))
-            if res.get("ok"):
-                track_message(chat_id, res.get("result", {}).get("message_id"))
-    except Exception as e:
-        send_msg(chat_id, f"Ошибка озвучки: {e}", reply_markup=get_main_keyboard(chat_id))
+    audio = generate_voice_bytes(chat_id, text)
+    if audio:
+        res = tg_post("sendVoice", {"chat_id": chat_id},
+                      files={"voice": ("voice.mp3", audio)}, timeout=(5, 30))
+        if res.get("ok"):
+            track_message(chat_id, res.get("result", {}).get("message_id"))
+    else:
+        send_msg(chat_id, "Не удалось озвучить.", reply_markup=get_main_keyboard(chat_id))
 
 def split_text(text, limit=4000):
     chunks = []
@@ -551,31 +611,22 @@ def send_smart_reply(chat_id, full_text):
 
 def send_image(chat_id, prompt, style_suffix=""):
     tg_post("sendChatAction", {"chat_id": chat_id, "action": "upload_photo"}, timeout=(3, 8))
-    encoded = urllib.parse.quote(prompt + style_suffix)
-    url = f"{IMG_AI_URL}{encoded}?width=1024&height=1024&seed={int(time.time())}&model=flux&nologo=true"
-    try:
-        r = requests.get(url, timeout=(5, 35))
-        ct = (r.headers.get("Content-Type") or "").lower()
-        if r.status_code == 200 and "image" in ct:
-            res = tg_post("sendPhoto",
-                          {"chat_id": chat_id, "caption": f"🎨 {prompt}",
-                           "reply_markup": json.dumps(get_main_keyboard(chat_id), ensure_ascii=False)},
-                          files={"photo": ("image.jpg", r.content)}, timeout=(5, 30))
-            if res.get("ok"):
-                track_message(chat_id, res.get("result", {}).get("message_id"))
-        else:
-            send_msg(chat_id, f"Ошибка генерации ({r.status_code})", reply_markup=get_main_keyboard(chat_id))
-    except Exception as e:
-        send_msg(chat_id, f"Ошибка фото: {e}", reply_markup=get_main_keyboard(chat_id))
+    img, err = generate_image_bytes(prompt, style_suffix)
+    if err or not img:
+        send_msg(chat_id, f"Ошибка генерации ({err})", reply_markup=get_main_keyboard(chat_id))
+        return
+    res = tg_post("sendPhoto",
+                  {"chat_id": chat_id, "caption": f"🎨 {prompt}",
+                   "reply_markup": json.dumps(get_main_keyboard(chat_id), ensure_ascii=False)},
+                  files={"photo": ("image.jpg", img)}, timeout=(5, 30))
+    if res.get("ok"):
+        track_message(chat_id, res.get("result", {}).get("message_id"))
 
-# ========== ГЕНЕРАЦИЯ ВИДЕО ==========
-def send_video(chat_id, prompt, model="wan-2.2-fast", duration=4):
+def send_video(chat_id, prompt):
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
         send_msg(chat_id, "🎬 Напиши, какое видео сгенерировать (промпт).", reply_markup=get_main_keyboard(chat_id))
         return
-
-    # Сразу предупреждаем пользователя, что видео может генерироваться несколько минут
     send_msg(
         chat_id,
         f"🎬 Запускаю генерацию видео:\n«{clean_prompt}»\n\n"
@@ -584,65 +635,29 @@ def send_video(chat_id, prompt, model="wan-2.2-fast", duration=4):
         reply_markup=get_main_keyboard(chat_id)
     )
     tg_post("sendChatAction", {"chat_id": chat_id, "action": "upload_video"}, timeout=(3, 8))
-
-    encoded = urllib.parse.quote(clean_prompt)
-    urls = [
-        f"{VIDEO_AI_URL}{encoded}?model={model}&duration={duration}&aspectRatio=16:9",
-        f"{VIDEO_AI_FALLBACK_URL}{encoded}?model={model}",
-    ]
-
-    video_bytes = None
-    last_status = None
-    for url in urls:
-        try:
-            r = requests.get(url, timeout=(10, 240))
-            last_status = r.status_code
-            ct = (r.headers.get("Content-Type") or "").lower()
-            if r.status_code == 200:
-                if "video" in ct or "octet-stream" in ct:
-                    if len(r.content) > 2000:
-                        video_bytes = r.content
-                        break
-                elif "json" in ct:
-                    data = r.json()
-                    vurl = data.get("url") or data.get("video_url") or (data.get("data", {}) or {}).get("url")
-                    if vurl:
-                        vr = requests.get(vurl, timeout=(10, 240))
-                        if vr.status_code == 200 and len(vr.content) > 2000:
-                            video_bytes = vr.content
-                            break
-        except requests.exceptions.Timeout:
-            last_status = "timeout"
-        except Exception as e:
-            last_status = str(e)
-
-    if not video_bytes:
-        send_msg(
-            chat_id,
-            f"⚠️ Не удалось сгенерировать видео (статус: {last_status}).\n"
-            "Попробуй ещё раз чуть позже или упрости промпт.",
-            reply_markup=get_main_keyboard(chat_id)
-        )
+    url, err = generate_video_url(clean_prompt)
+    if err or not url:
+        send_msg(chat_id, f"⚠️ Не удалось сгенерировать видео ({err}). Попробуй позже.", reply_markup=get_main_keyboard(chat_id))
         return
-
-    # Пытаемся отправить как видео
-    res = tg_post(
-        "sendVideo",
-        {"chat_id": chat_id, "caption": f"🎬 Видео готово!\nПромпт: {clean_prompt}"},
-        files={"video": ("video.mp4", video_bytes)},
-        timeout=(10, 90)
-    )
+    try:
+        vr = requests.get(url, timeout=(10, 300))
+        if vr.status_code != 200 or len(vr.content) < 2000:
+            send_msg(chat_id, "⚠️ Видео не скачалось (пустой ответ). Попробуй ещё раз.", reply_markup=get_main_keyboard(chat_id))
+            return
+        video_bytes = vr.content
+    except requests.exceptions.Timeout:
+        send_msg(chat_id, "⚠️ Таймаут: генерация видео заняла слишком много времени. Попробуй позже.", reply_markup=get_main_keyboard(chat_id))
+        return
+    except Exception as e:
+        send_msg(chat_id, f"⚠️ Ошибка генерации видео: {e}", reply_markup=get_main_keyboard(chat_id))
+        return
+    res = tg_post("sendVideo", {"chat_id": chat_id, "caption": f"🎬 Видео готово!\nПромпт: {clean_prompt}"},
+                  files={"video": ("video.mp4", video_bytes)}, timeout=(10, 90))
     if res.get("ok"):
         track_message(chat_id, res.get("result", {}).get("message_id"))
         return
-
-    # Фолбэк — отправляем как документ (если Telegram не принял видеоформат)
-    res2 = tg_post(
-        "sendDocument",
-        {"chat_id": chat_id, "caption": f"🎬 Видео готово (отправлено файлом)!\nПромпт: {clean_prompt}"},
-        files={"document": ("video.mp4", video_bytes)},
-        timeout=(10, 90)
-    )
+    res2 = tg_post("sendDocument", {"chat_id": chat_id, "caption": f"🎬 Видео готово (файлом)!\nПромпт: {clean_prompt}"},
+                   files={"document": ("video.mp4", video_bytes)}, timeout=(10, 90))
     if res2.get("ok"):
         track_message(chat_id, res2.get("result", {}).get("message_id"))
     else:
@@ -669,14 +684,14 @@ HELP_TEXT = (
     "• `<video>` или `/video промпт` — генерация видео\n"
     "  ⏳ Генерация видео может занять несколько минут (обычно 1–3 мин)\n"
     "• 💾 Сохранить чат, 🆔 Мой код, 🕶 Инкогнито\n"
+    "• 🌐 Приложение — открыть веб-интерфейс внутри Telegram\n"
     "• `/status` — проверить состояние бота"
 )
 
-# ========== ОБРАБОТКА ОДНОГО СООБЩЕНИЯ ==========
+# ========== ОБРАБОТКА СООБЩЕНИЙ БОТА ==========
 def handle_message(msg):
     chat_id = msg["chat"]["id"]
     track_message(chat_id, msg.get("message_id"))
-
     if "photo" in msg:
         kind = "photo"
     elif "document" in msg:
@@ -687,10 +702,8 @@ def handle_message(msg):
         kind = "text"
     else:
         kind = "other"
-
     log_message(chat_id, msg, kind)
     update_chat_meta(chat_id, msg, user_incognito.get(chat_id, False))
-
     try:
         if "photo" in msg:
             tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=(3, 8))
@@ -698,7 +711,6 @@ def handle_message(msg):
             caption = msg.get("caption", "Опиши, что на фото.")
             send_smart_reply(chat_id, ask_ai(chat_id, caption, image_b64=img_b64))
             return
-
         if "document" in msg:
             tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=(3, 8))
             doc = msg["document"]
@@ -709,14 +721,11 @@ def handle_message(msg):
             prompt = f"Файл `{fname}`.\nЗадача: {caption}\n\n```\n{content}\n```"
             send_smart_reply(chat_id, ask_ai(chat_id, prompt))
             return
-
         if "voice" in msg or "audio" in msg:
             send_msg(chat_id, "❌ Голосовые пока отключены.", reply_markup=get_main_keyboard(chat_id))
             return
-
         if "text" not in msg:
             return
-
         text = msg["text"]
 
         if text == "/start":
@@ -731,8 +740,11 @@ def handle_message(msg):
                      f"Йоу! Я Syntix. Твой код: `{code}`{extra}\n"
                      "Теги: `<voice>` `<k>` `<n>` `<file form=py>` `<video>`.\n"
                      "🎬 Видео можно сделать кнопкой или тегом `<video>` (займёт несколько минут).\n"
-                     "Напиши `/status` для проверки бота.",
+                     "🌐 Открой приложение кнопкой в меню или ниже.",
                      parse_mode="Markdown", reply_markup=get_main_keyboard(chat_id))
+            if WEBAPP_URL:
+                inline = {"inline_keyboard": [[{"text": "🌐 Открыть приложение Syntix", "web_app": {"url": WEBAPP_URL}}]]}
+                send_msg(chat_id, "Веб-приложение:", reply_markup=inline)
         elif text in ("/help", "ℹ️ Помощь и команды"):
             send_msg(chat_id, HELP_TEXT, parse_mode="Markdown", reply_markup=get_main_keyboard(chat_id))
         elif text == "/status":
@@ -785,12 +797,10 @@ def handle_message(msg):
             send_msg(chat_id, "🎨 Напиши промпт для картинки:", reply_markup=get_main_keyboard(chat_id))
         elif text in ("/video", "🎬 Создать видео"):
             user_state[chat_id] = "wait_video_prompt"
-            send_msg(
-                chat_id,
-                "🎬 Напиши промпт для видео (например: «кот в космосе, неон, кино»).\n"
-                "⏳ Учти: генерация видео может занять несколько минут (обычно 1–3 мин).",
-                reply_markup=get_main_keyboard(chat_id)
-            )
+            send_msg(chat_id,
+                     "🎬 Напиши промпт для видео (например: «кот в космосе, неон, кино»).\n"
+                     "⏳ Учти: генерация видео может занять несколько минут (обычно 1–3 мин).",
+                     reply_markup=get_main_keyboard(chat_id))
         elif text == "🔊 Озвучить текст":
             user_state[chat_id] = "wait_voice_text"
             send_msg(chat_id, "🔊 Пришли текст:", reply_markup=get_main_keyboard(chat_id))
@@ -799,6 +809,12 @@ def handle_message(msg):
             kb = {"keyboard": [[{"text": "py"}, {"text": "js"}], [{"text": "html"}, {"text": "txt"}], [{"text": "🔙 Назад в меню"}]],
                   "resize_keyboard": True}
             send_msg(chat_id, "📁 Формат файла:", reply_markup=kb)
+        elif text == "🌐 Приложение":
+            if WEBAPP_URL:
+                inline = {"inline_keyboard": [[{"text": "🌐 Открыть приложение Syntix", "web_app": {"url": WEBAPP_URL}}]]}
+                send_msg(chat_id, "Нажми кнопку ниже:", reply_markup=inline)
+            else:
+                send_msg(chat_id, "⚠️ Веб-приложение не настроено (нет WEBAPP_URL / RENDER_EXTERNAL_URL).", reply_markup=get_main_keyboard(chat_id))
         elif text.startswith("/img "):
             send_image(chat_id, text[5:].strip())
         elif text.startswith("/voice "):
@@ -857,33 +873,19 @@ def handle_message(msg):
             send_as_file(chat_id, text, ext)
         else:
             tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=(3, 8))
-            want_voice = "<voice>" in text
-            want_video = "<video>" in text
-            clean = text.replace("<voice>", "").replace("<video>", "")
-            mode_override = None
-            if "<k>" in clean:
-                mode_override = False
-                clean = clean.replace("<k>", "")
-            elif "<n>" in clean:
-                mode_override = True
-                clean = clean.replace("<n>", "")
-            want_file = None
-            m = re.search(r"<file\s+form=([a-zA-Z0-9]+)>", clean)
-            if m:
-                want_file = m.group(1).lower()
-                clean = re.sub(r"<file\s+form=[a-zA-Z0-9]+>", "", clean)
-            clean = clean.strip()
-
+            clean, flags = parse_tags(text)
+            want_voice = flags["voice"]
+            want_video = flags["video"]
+            mode_override = flags["mode"]
+            want_file = flags["file"]
             if want_video:
                 if not clean:
                     send_msg(chat_id, "🎬 Напиши промпт для видео после тега `<video>` или без него.", reply_markup=get_main_keyboard(chat_id))
                 else:
                     send_video(chat_id, clean)
                 return
-
             if not clean:
                 clean = "Расскажи что-нибудь интересное."
-
             answer = ask_ai(chat_id, clean, mode_override=mode_override)
             if want_file:
                 if is_ai_error(answer):
@@ -901,7 +903,7 @@ def handle_message(msg):
     finally:
         save_storage()
 
-# ========== ЦИКЛ ПОЛЛИНГА + WATCHDOG ==========
+# ========== ЦИКЛ ПОЛЛИНГА ==========
 POOL = ThreadPoolExecutor(max_workers=4)
 _bot_thread = None
 
@@ -914,14 +916,19 @@ def run_bot_loop():
         print(f"[init] deleteWebhook: {r.get('ok')} {r.get('description', '')}", flush=True)
     except Exception as e:
         print(f"[init] deleteWebhook error: {e}", flush=True)
-    print(f"✅ Syntix запущен! Владелец: {OWNER_ID or 'не задан'}", flush=True)
-
+    if WEBAPP_URL:
+        try:
+            r = requests.post(f"{TG_URL}/setChatMenuButton",
+                              json={"menu_button": {"type": "web_app", "text": "Syntix", "web_app": {"url": WEBAPP_URL}}},
+                              timeout=(5, 15)).json()
+            print("[init] setChatMenuButton:", r.get("ok"), r.get("description", ""), flush=True)
+        except Exception as e:
+            print("[init] setChatMenuButton error:", e, flush=True)
+    print(f"✅ Syntix запущен! Владелец: {OWNER_ID or 'не задан'} | WebApp: {WEBAPP_URL or 'не задан'}", flush=True)
     offset = 0
     while True:
         try:
-            resp = requests.get(f"{TG_URL}/getUpdates",
-                                params={"offset": offset, "timeout": 15},
-                                timeout=(5, 22)).json()
+            resp = requests.get(f"{TG_URL}/getUpdates", params={"offset": offset, "timeout": 15}, timeout=(5, 22)).json()
             BOT_STATUS["last_poll"] = time.time()
             if not resp.get("ok"):
                 err = resp.get("error_code")
@@ -930,7 +937,6 @@ def run_bot_loop():
                 print(f"⚠️ Telegram error {err}: {desc}", flush=True)
                 time.sleep(5 if err == 409 else 3)
                 continue
-
             BOT_STATUS["last_error"] = ""
             for update in resp.get("result", []):
                 offset = update["update_id"] + 1
@@ -966,9 +972,8 @@ def watchdog():
 def keep_alive():
     url = os.environ.get("RENDER_EXTERNAL_URL")
     if not url:
-        print("[keep_alive] RENDER_EXTERNAL_URL не задан (локальный запуск)", flush=True)
+        print("[keep_alive] RENDER_EXTERNAL_URL не задан", flush=True)
         return
-    print(f"[keep_alive] пингуем {url}/health каждые 10 мин", flush=True)
     while True:
         time.sleep(600)
         try:
@@ -977,7 +982,39 @@ def keep_alive():
         except Exception as e:
             print(f"[keep_alive] error: {e}", flush=True)
 
-# ========== FLASK ДЛЯ RENDER ==========
+# ========== АВТОРИЗАЦИЯ WEBAPP ==========
+def verify_init_data(init_data):
+    if not init_data:
+        return None
+    try:
+        parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        hash_val = parsed.pop("hash", None)
+        if not hash_val:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret_key = hmac.new(b"WebAppData", TG_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        computed = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(computed, hash_val):
+            return None
+        return json.loads(parsed.get("user", "{}"))
+    except Exception:
+        return None
+
+def get_auth_chat_id():
+    init_data = request.headers.get("X-Telegram-Init-Data", "")
+    if not init_data and request.is_json:
+        data = request.get_json(silent=True) or {}
+        init_data = data.get("initData", "")
+    user = verify_init_data(init_data)
+    if user and user.get("id"):
+        return int(user["id"])
+    if os.environ.get("DEV_ALLOW_NO_AUTH") == "1":
+        dbg = request.headers.get("X-Debug-Chat-Id", "")
+        if dbg.isdigit():
+            return int(dbg)
+    return None
+
+# ========== FLASK ==========
 app = Flask(__name__)
 
 @app.route("/")
@@ -988,11 +1025,177 @@ def index():
 def health():
     alive = bool(_bot_thread and _bot_thread.is_alive())
     return jsonify({
-        "ok": True,
-        "bot_alive": alive,
+        "ok": True, "bot_alive": alive,
         "last_poll_ago": round(time.time() - BOT_STATUS["last_poll"], 1) if BOT_STATUS["last_poll"] else None,
         "last_error": BOT_STATUS["last_error"],
     }), 200 if alive else 500
+
+@app.route("/app")
+def webapp_index():
+    return send_from_directory(WEBAPP_DIR, "index.html")
+
+@app.route("/app/<path:filename>")
+def webapp_static(filename):
+    return send_from_directory(WEBAPP_DIR, filename)
+
+@app.route("/api/me")
+def api_me():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    return jsonify(ok=True, chat_id=chat_id, code=get_user_code(chat_id),
+                   mode=bool(user_detail_mode.get(chat_id, False)),
+                   incognito=bool(user_incognito.get(chat_id, False)),
+                   owner=is_owner(chat_id))
+
+@app.route("/api/history")
+def api_history():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    msgs = [{"role": m["role"], "text": content_to_text(m["content"])} for m in user_memory.get(chat_id, [])]
+    return jsonify(ok=True, messages=msgs)
+
+@app.route("/api/ask", methods=["POST"])
+def api_ask():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="empty"), 400
+    clean, flags = parse_tags(text)
+    if flags["video"]:
+        return jsonify(ok=True, type="video", prompt=clean or text)
+    if not clean:
+        clean = "Расскажи что-нибудь интересное."
+    answer = ask_ai(chat_id, clean, mode_override=flags["mode"])
+    if flags["file"]:
+        blocks = re.findall(r"```[a-zA-Z0-9_+-]*\n([\s\S]*?)```", answer)
+        content = blocks[0] if blocks else answer
+        return jsonify(ok=True, type="file", content=content, ext=flags["file"], answer=answer)
+    return jsonify(ok=True, type="text", answer=answer, voice=flags["voice"])
+
+@app.route("/api/image", methods=["POST"])
+def api_image():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    data = request.get_json(silent=True) or {}
+    prompt = (data.get("prompt") or "").strip()
+    style_label = data.get("style") or "🎨 Без стиля"
+    if not prompt:
+        return jsonify(ok=False, error="empty"), 400
+    suffix = IMAGE_STYLES.get(style_label, "")
+    img, err = generate_image_bytes(prompt, suffix)
+    if err or not img:
+        return jsonify(ok=False, error=err or "image failed"), 500
+    b64 = base64.b64encode(img).decode()
+    return jsonify(ok=True, data_uri=f"data:image/jpeg;base64,{b64}")
+
+@app.route("/api/video", methods=["POST"])
+def api_video():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    data = request.get_json(silent=True) or {}
+    prompt = (data.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="empty"), 400
+    url, err = generate_video_url(prompt)
+    if err or not url:
+        return jsonify(ok=False, error=err or "video failed"), 500
+    token = secrets.token_urlsafe(16)
+    with VIDEO_TOKENS_LOCK:
+        now = time.time()
+        for k in [k for k, v in video_tokens.items() if v[2] < now]:
+            video_tokens.pop(k, None)
+        video_tokens[token] = (chat_id, url, now + 600)
+    return jsonify(ok=True, proxy_url=f"/api/video_proxy?token={token}")
+
+@app.route("/api/video_proxy")
+def api_video_proxy():
+    token = request.args.get("token", "")
+    with VIDEO_TOKENS_LOCK:
+        info = video_tokens.pop(token, None)
+    if not info:
+        return "invalid", 403
+    cid, url, exp = info
+    if time.time() > exp:
+        return "expired", 403
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not (host == "sharktide-lightning.hf.space" or host.endswith(".hf.space")):
+        return "forbidden", 403
+    try:
+        r = requests.get(url, stream=True, timeout=(10, 300))
+        if r.status_code != 200:
+            return f"upstream {r.status_code}", 502
+        ct = r.headers.get("Content-Type", "video/mp4")
+        return Response(stream_with_context(r.iter_content(chunk_size=8192)), content_type=ct)
+    except Exception as e:
+        return str(e), 500
+
+@app.route("/api/voice", methods=["POST"])
+def api_voice():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="empty"), 400
+    audio = generate_voice_bytes(chat_id, text)
+    if not audio:
+        return jsonify(ok=False, error="voice failed"), 500
+    return Response(audio, mimetype="audio/mpeg")
+
+@app.route("/api/clear", methods=["POST"])
+def api_clear():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    user_memory[chat_id] = []
+    save_storage()
+    return jsonify(ok=True)
+
+@app.route("/api/incognito", methods=["POST"])
+def api_incognito():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    user_incognito[chat_id] = not user_incognito.get(chat_id, False)
+    save_storage()
+    return jsonify(ok=True, incognito=user_incognito[chat_id])
+
+@app.route("/api/mode", methods=["POST"])
+def api_mode():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    user_detail_mode[chat_id] = not user_detail_mode.get(chat_id, False)
+    save_storage()
+    return jsonify(ok=True, mode=user_detail_mode[chat_id])
+
+@app.route("/api/tags")
+def api_tags():
+    return jsonify(ok=True, text=TAGS_TEXT)
+
+@app.route("/api/export")
+def api_export():
+    chat_id = get_auth_chat_id()
+    if not chat_id:
+        return jsonify(ok=False, error="unauthorized"), 401
+    hist = user_memory.get(chat_id, [])
+    code = get_user_code(chat_id)
+    header = (
+        f"=== ИСТОРИЯ ЧАТА SYNTIX ===\nДата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"Chat ID: {chat_id}\nКод: {code}\nСообщений: {len(hist)}\n{'=' * 40}\n\n"
+    )
+    text = header + _history_to_text(hist)
+    return Response(text, mimetype="text/plain",
+                    headers={"Content-Disposition": f"attachment; filename=syntix_{code}.txt"})
 
 if __name__ == "__main__":
     _bot_thread = threading.Thread(target=run_bot_loop, daemon=True)
