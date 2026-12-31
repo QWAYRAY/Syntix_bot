@@ -11,17 +11,15 @@ import requests
 from flask import Flask
 
 # ========== НАСТРОЙКИ ==========
-TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
-if not TG_TOKEN:
-    raise RuntimeError("❌ Не задана переменная окружения TELEGRAM_TOKEN")
+# Если переменные окружения не заданы на Render — используются эти значения по умолчанию
+TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "9263787328:AAErvw_GelM74-wldznb76XqgJcfTx-DI4A").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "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").strip()
 
 TG_URL = "https://api.telegram.org/bot" + TG_TOKEN
 TG_FILE_URL = "https://api.telegram.org/file/bot" + TG_TOKEN
-TEXT_AI_URL = "https://text.pollinations.ai/"
-TEXT_AI_OPENAI_URL = "https://text.pollinations.ai/openai"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 IMG_AI_URL = "https://image.pollinations.ai/prompt/"
 
-# Папка для хранения базы (на Render можно использовать /tmp или постоянный диск)
 BASE_DIR = os.environ.get("STORAGE_DIR", "/tmp")
 STORAGE_FILE = os.path.join(BASE_DIR, "chats_storage.json")
 
@@ -84,12 +82,12 @@ def load_storage():
         meta_global = data.pop("_meta", {}) if isinstance(data, dict) else {}
         try:
             OWNER_ID = int(meta_global.get("owner_id", 0) or 0)
-        except:
+        except Exception:
             OWNER_ID = 0
         for cid_str, ch in data.items():
             try:
                 cid = int(cid_str)
-            except:
+            except Exception:
                 continue
             if ch.get("history"):
                 user_memory[cid] = ch["history"]
@@ -106,6 +104,7 @@ def load_storage():
                 "count": ch.get("count", 0),
                 "code": ch.get("code"),
             }
+        print(f"[storage] loaded {len(chat_meta)} chats, owner={OWNER_ID} from {STORAGE_FILE}")
     except Exception as e:
         print(f"[storage load error] {e}")
 
@@ -192,7 +191,7 @@ def delete_all_messages(chat_id):
         try:
             requests.post(f"{TG_URL}/deleteMessage", json={"chat_id": chat_id, "message_id": mid}, timeout=10)
             time.sleep(0.05)
-        except:
+        except Exception:
             pass
 
 def has_cyrillic(s):
@@ -202,7 +201,7 @@ def is_ai_error(s):
     if not s:
         return True
     head = s.strip()[:80]
-    return head.startswith(("Ошибка сервера", "Ошибка сети", "⚠️", "[STT"))
+    return head.startswith(("Ошибка сервера", "Ошибка сети", "⚠️", "[STT", "Ошибка Groq"))
 
 def get_system_prompt(chat_id, mode_override=None, user_prompt=""):
     is_detailed = mode_override if mode_override is not None else user_detail_mode.get(chat_id, False)
@@ -256,24 +255,6 @@ def build_compact_history(chat_id):
     compacted.reverse()
     return compacted
 
-def extract_answer_from_response(resp):
-    txt = (resp.text or "").strip()
-    if not txt:
-        return ""
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            if "choices" in data and data["choices"]:
-                msg = data["choices"][0].get("message", {})
-                c = msg.get("content")
-                if isinstance(c, str) and c.strip():
-                    return c
-            if "content" in data and isinstance(data["content"], str):
-                return data["content"]
-    except:
-        pass
-    return txt
-
 def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
     incognito = user_incognito.get(chat_id, False)
     if image_b64:
@@ -283,6 +264,7 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
         ]
     else:
         user_content = prompt
+
     if incognito:
         history_msgs = [{"role": "user", "content": user_content}]
     else:
@@ -291,32 +273,55 @@ def ask_ai(chat_id, prompt, image_b64=None, mode_override=None):
         user_memory[chat_id].append({"role": "user", "content": user_content})
         user_memory[chat_id] = user_memory[chat_id][-MAX_HISTORY:]
         history_msgs = build_compact_history(chat_id)
+
     sys_prompt = get_system_prompt(chat_id, mode_override, prompt)
     messages = [{"role": "system", "content": sys_prompt}] + history_msgs
-    attempts = [
-        ("openai_ep_openai", TEXT_AI_OPENAI_URL, {"model": "openai", "messages": messages, "referrer": "tg-bot"}),
-        ("root_openai", TEXT_AI_URL, {"model": "openai", "messages": messages, "referrer": "tg-bot"}),
-        ("openai_ep_mistral", TEXT_AI_OPENAI_URL, {"model": "mistral", "messages": messages, "referrer": "tg-bot"}),
-        ("root_default", TEXT_AI_URL, {"messages": messages, "referrer": "tg-bot"}),
-    ]
-    last_status = None
-    for _, url, payload in attempts:
+
+    if image_b64:
+        models = [
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+        ]
+    else:
+        models = [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+        ]
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json"
+    }
+
+    last_err = None
+    for model in models:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 4096
+        }
         try:
-            resp = requests.post(url, json=payload, timeout=55)
-            last_status = resp.status_code
+            resp = requests.post(GROQ_URL, json=payload, headers=headers, timeout=55)
             if resp.status_code == 200:
-                answer = extract_answer_from_response(resp)
-                if answer and not is_ai_error(answer):
+                data = resp.json()
+                answer = data["choices"][0]["message"]["content"]
+                if answer and answer.strip():
                     if not incognito:
                         user_memory[chat_id].append({"role": "assistant", "content": answer})
-                    return answer
+                    return answer.strip()
+            else:
+                last_err = f"Ошибка Groq ({resp.status_code}): {resp.text[:200]}"
+                if resp.status_code in (401, 403):
+                    break
         except Exception as e:
-            last_status = str(e)
-    if last_status == 402:
-        return "⚠️ ИИ временно недоступен: Pollinations вернул 402 (лимит бесплатного API). Попробуй через минуту или сократи запрос."
-    if last_status == 429:
-        return "⚠️ Слишком много запросов (429). Подожди 10–20 секунд."
-    return f"Ошибка сервера ({last_status})"
+            last_err = f"Ошибка сети: {e}"
+
+    if last_err and "429" in last_err:
+        return "⚠️ Лимит Groq (429). Подожди 10–20 секунд и повтори."
+    if last_err and "401" in last_err:
+        return "⚠️ Неверный ключ Groq (401). Проверь GROQ_API_KEY."
+    return last_err or "⚠️ Groq не ответил."
 
 def send_msg(chat_id, text, parse_mode=None, reply_markup=None):
     if not text or not text.strip():
@@ -471,6 +476,7 @@ def export_all_chats(chat_id):
     ).json()
     if res.get("ok"):
         track_message(chat_id, res.get("result", {}).get("message_id"))
+
     backup = {}
     for cid, meta in chat_meta.items():
         backup[str(cid)] = {
@@ -658,11 +664,45 @@ def download_tg_file(file_id):
     info = requests.get(f"{TG_URL}/getFile", params={"file_id": file_id}, timeout=15).json()
     return requests.get(f"{TG_FILE_URL}/{info['result']['file_path']}", timeout=30).content
 
-# ========== ОСНОВНОЙ ЦИКЛ БОТА (В ОТДЕЛЬНОМ ПОТОКЕ) ==========
+# ========== ТЕКСТЫ ==========
+TAGS_TEXT = (
+    "🏷 **Все теги-модификаторы Syntix:**\n\n"
+    "`<voice>` — озвучить ответ ИИ\n"
+    "`<k>` — кратко (1–3 предложения)\n"
+    "`<n>` — подробно (неограниченно)\n"
+    "`<file form=py>` — создать файл (`py`, `js`, `html`, `txt`, `md`, `json`, `css`, `cpp`, `java`, ...)\n\n"
+    "**Примеры:**\n"
+    "• `Расскажи про Python <voice>`\n"
+    "• `Напиши сортировку <file form=py> <k>`\n"
+    "• `Объясни квантовую физику <n> <voice>`\n\n"
+    "Можно комбинировать любые теги."
+)
+
+HELP_TEXT = (
+    "🚀 **Syntix — возможности:**\n\n"
+    "1. **Чтение файлов:** кинь `.py`, `.js`, `.txt` и т.д.\n"
+    "2. **Фото (Vision):** отправь фото с вопросом.\n"
+    "3. **Создание файлов:** `<file form=js>` (`py`, `html`, `java`, `txt`...).\n"
+    "4. **Озвучка ответа:** `<voice>`.\n"
+    "5. **Кратко/подробно:** `<k>` / `<n>` или кнопка 📏.\n"
+    "6. **Голос диктора:** кнопка 🎙 или `/setvoice`.\n"
+    "7. **Картинки со стилями:** кнопка 🎨.\n"
+    "8. **Теги <>:** кнопка 🏷 или `/tags`.\n"
+    "9. **💾 Сохранить чат:** кнопка 💾 или `/savechat` — файл **сразу** приходит в твой чат.\n"
+    "10. **🆔 Мой код:** персональный код чата (шифр из юзера).\n"
+    "11. **Инкогнито:** кнопка 🕶 или `/incognito`.\n"
+    "12. **Удалить всё:** кнопка 🗑 или `/deleteall`.\n\n"
+    "👑 **Владелец** (первый `/start`) дополнительно видит «📋 Список чатов» и «📤 Сохранить все чаты».\n\n"
+    "🤖 **ИИ:** Groq (Llama 3.3 70B + Llama 4 Scout для фото), бесплатно.\n\n"
+    "💡 Все файлы приходят как вложение. Чтобы сохранить на устройство — тапни файл → **«Сохранить в Файлы»** (iOS) / **«Сохранить как»** (ПК).\n\n"
+    f"💾 Локальная база: `{STORAGE_FILE}`"
+)
+
+# ========== ОСНОВНОЙ ЦИКЛ БОТА ==========
 def run_bot():
     global OWNER_ID
     load_storage()
-    print(f"✅ Syntix запущен! Владелец: {OWNER_ID or 'не задан'}")
+    print(f"✅ Syntix (Groq) запущен! Владелец: {OWNER_ID or 'не задан'}")
     offset = 0
     while True:
         try:
@@ -679,17 +719,20 @@ def run_bot():
                     print(f"⚠️ Telegram error {err}: {resp.get('description')}")
                     time.sleep(3)
                 continue
+
             for update in resp.get("result", []):
                 offset = update["update_id"] + 1
                 cq = update.get("callback_query")
                 if cq:
                     requests.post(f"{TG_URL}/answerCallbackQuery", json={"callback_query_id": cq.get("id")}, timeout=10)
                     continue
+
                 msg = update.get("message")
                 if not msg:
                     continue
                 chat_id = msg["chat"]["id"]
                 track_message(chat_id, msg.get("message_id"))
+
                 if "photo" in msg:
                     kind = "photo"
                 elif "document" in msg:
@@ -700,8 +743,10 @@ def run_bot():
                     kind = "text"
                 else:
                     kind = "other"
+
                 log_message(chat_id, msg, kind)
                 update_chat_meta(chat_id, msg, user_incognito.get(chat_id, False))
+
                 try:
                     if "photo" in msg:
                         requests.post(f"{TG_URL}/sendChatAction", json={"chat_id": chat_id, "action": "typing"})
@@ -712,6 +757,7 @@ def run_bot():
                         except Exception as e:
                             send_msg(chat_id, f"Фото не обработано: {e}", reply_markup=get_main_keyboard(chat_id))
                         continue
+
                     if "document" in msg:
                         requests.post(f"{TG_URL}/sendChatAction", json={"chat_id": chat_id, "action": "typing"})
                         try:
@@ -727,12 +773,16 @@ def run_bot():
                         except Exception as e:
                             send_msg(chat_id, f"Файл не прочитан: {e}", reply_markup=get_main_keyboard(chat_id))
                         continue
+
                     if "voice" in msg or "audio" in msg:
                         send_msg(chat_id, "❌ Голосовые отключены (нужен STT-сервис).", reply_markup=get_main_keyboard(chat_id))
                         continue
+
                     if "text" not in msg:
                         continue
+
                     text = msg["text"]
+
                     if text == "/start":
                         user_state.pop(chat_id, None)
                         became_owner = False
@@ -747,7 +797,7 @@ def run_bot():
                                  f"Йоу! Я Syntix. Твой персональный код: `{code}`{extra}\n\n"
                                  "У тебя своя история и свой файл — 💾 «Сохранить чат» пришлёт .txt сразу, без подтверждений.\n"
                                  "Теги: `<voice>` `<k>` `<n>` `<file form=py>`.\n"
-                                 "🤖 ИИ бесплатный (Pollinations), без ключей.\n"
+                                 "🤖 ИИ: Groq (Llama 3.3 70B), бесплатно.\n"
                                  "Кнопки ниже 👇",
                                  parse_mode="Markdown", reply_markup=get_main_keyboard(chat_id))
                     elif text in ("/help", "ℹ️ Помощь и команды"):
@@ -941,55 +991,19 @@ def run_bot():
             print(f"[LOOP ERROR] {e}")
             time.sleep(3)
 
-# ========== ТЕКСТЫ ==========
-TAGS_TEXT = (
-    "🏷 **Все теги-модификаторы Syntix:**\n\n"
-    "`<voice>` — озвучить ответ ИИ\n"
-    "`<k>` — кратко (1–3 предложения)\n"
-    "`<n>` — подробно (неограниченно)\n"
-    "`<file form=py>` — создать файл (`py`, `js`, `html`, `txt`, `md`, `json`, `css`, `cpp`, `java`, ...)\n\n"
-    "**Примеры:**\n"
-    "• `Расскажи про Python <voice>`\n"
-    "• `Напиши сортировку <file form=py> <k>`\n"
-    "• `Объясни квантовую физику <n> <voice>`\n\n"
-    "Можно комбинировать любые теги."
-)
-
-HELP_TEXT = (
-    "🚀 **Syntix — возможности:**\n\n"
-    "1. **Чтение файлов:** кинь `.py`, `.js`, `.txt` и т.д.\n"
-    "2. **Фото (Vision):** отправь фото с вопросом.\n"
-    "3. **Создание файлов:** `<file form=js>` (`py`, `html`, `java`, `txt`...).\n"
-    "4. **Озвучка ответа:** `<voice>`.\n"
-    "5. **Кратко/подробно:** `<k>` / `<n>` или кнопка 📏.\n"
-    "6. **Голос диктора:** кнопка 🎙 или `/setvoice`.\n"
-    "7. **Картинки со стилями:** кнопка 🎨.\n"
-    "8. **Теги <>:** кнопка 🏷 или `/tags`.\n"
-    "9. **💾 Сохранить чат:** кнопка 💾 или `/savechat` — файл **сразу** приходит в твой чат.\n"
-    "10. **🆔 Мой код:** персональный код чата (шифр из юзера).\n"
-    "11. **Инкогнито:** кнопка 🕶 или `/incognito`.\n"
-    "12. **Удалить всё:** кнопка 🗑 или `/deleteall`.\n\n"
-    "👑 **Владелец** (первый `/start`) дополнительно видит «📋 Список чатов» и «📤 Сохранить все чаты».\n\n"
-    "🤖 **ИИ бесплатный и свободный:** Pollinations, без ключей и регистрации.\n\n"
-    "💡 Все файлы приходят как вложение. Чтобы сохранить на устройство — тапни файл → **«Сохранить в Файлы»** (iOS) / **«Сохранить как»** (ПК).\n\n"
-    f"💾 Локальная база: `{STORAGE_FILE}`"
-)
-
 # ========== FLASK ДЛЯ RENDER ==========
 app = Flask(__name__)
 
 @app.route("/")
 def index():
-    return "Syntix bot is running"
+    return "Syntix bot is running (Groq)"
 
 @app.route("/health")
 def health():
     return "OK", 200
 
 if __name__ == "__main__":
-    # Запускаем бота в фоновом потоке
     bot_thread = threading.Thread(target=run_bot, daemon=True)
     bot_thread.start()
-    # Запускаем Flask-сервер (Render требует слушать $PORT)
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
