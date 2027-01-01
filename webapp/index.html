@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Syntix</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{
+  --bg: var(--tg-theme-bg-color, #0b1220);
+  --text: var(--tg-theme-text-color, #e5e7eb);
+  --sec: var(--tg-theme-secondary-bg-color, #111827);
+  --btn: var(--tg-theme-button-color, #2563eb);
+  --btntext: var(--tg-theme-button-text-color, #ffffff);
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+header{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:var(--sec);border-bottom:1px solid #1f2937}
+header .title{font-weight:700}
+.code{font-family:ui-monospace,Menlo,monospace;font-size:12px;opacity:.7;margin-left:6px}
+.status{font-size:12px;opacity:.7}
+.toolbar{display:flex;gap:6px;overflow-x:auto;padding:6px 8px;background:var(--sec);border-bottom:1px solid #1f2937}
+.toolbar button{white-space:nowrap;background:#1f2937;color:var(--text);border:1px solid #334155;border-radius:999px;padding:6px 10px;font-size:13px}
+#chat{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:88%;display:flex;flex-direction:column}
+.msg.user{align-self:flex-end;align-items:flex-end}
+.msg.assistant{align-self:flex-start;align-items:flex-start}
+.bubble{padding:10px 12px;border-radius:14px;line-height:1.4;word-wrap:break-word;white-space:normal}
+.msg.user .bubble{background:var(--btn);color:var(--btntext);border-bottom-right-radius:4px}
+.msg.assistant .bubble{background:var(--sec);border-bottom-left-radius:4px}
+.bubble pre{background:#0b1220;padding:8px;border-radius:8px;overflow-x:auto;margin:6px 0}
+.bubble code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
+.speak-btn{margin-top:4px;background:transparent;border:none;color:var(--text);opacity:.7;font-size:14px}
+.composer{display:flex;gap:8px;padding:8px;background:var(--sec);align-items:flex-end}
+textarea#input{flex:1;resize:none;border-radius:12px;border:1px solid #334155;background:#0f172a;color:var(--text);padding:10px;font-size:15px;max-height:120px}
+button.send{background:var(--btn);color:var(--btntext);border:none;border-radius:12px;padding:10px 14px;font-weight:600}
+.file-btn{display:inline-block;margin-top:4px;padding:8px 12px;background:#1f2937;border-radius:10px;color:var(--text);text-decoration:none}
+img,video{max-width:100%;border-radius:12px;display:block}
+</style>
+</head>
+<body>
+<header>
+  <div><span class="title">Syntix</span><span id="code" class="code"></span></div>
+  <div id="status" class="status"></div>
+</header>
+<div class="toolbar">
+  <button id="btn-k">⚡ Кратко</button>
+  <button id="btn-n">📖 Подробно</button>
+  <button id="btn-voice">🔊 Голос</button>
+  <button id="btn-img">🎨 Картинка</button>
+  <button id="btn-video">🎬 Видео</button>
+  <button id="btn-tags">🏷 Теги</button>
+  <button id="btn-clear">🧹 Очистить</button>
+  <button id="btn-incognito">🕶 Инкогнито</button>
+  <button id="btn-export">💾 История</button>
+</div>
+<div id="chat"></div>
+<div class="composer">
+  <textarea id="input" rows="1" placeholder="Сообщение..."></textarea>
+  <button class="send" id="send">➤</button>
+</div>
+<script>
+const tg = window.Telegram.WebApp;
+tg.ready(); tg.expand();
+if (tg.setHeaderColor) tg.setHeaderColor('#0b1220');
+const initData = tg.initData || "";
+const urlParams = new URLSearchParams(location.search);
+const debugChat = urlParams.get("chat") || "";
+
+const chatEl = document.getElementById('chat');
+const input = document.getElementById('input');
+const statusEl = document.getElementById('status');
+
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function renderMd(text){
+  let t = esc(text);
+  const blocks = [];
+  t = t.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (m, lang, code) => {
+    blocks.push('<pre><code>' + code + '</code></pre>');
+    return '\u0000B' + (blocks.length - 1) + '\u0000';
+  });
+  t = t.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  t = t.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  t = t.replace(/\n/g, '<br>');
+  t = t.replace(/\u0000B(\d+)\u0000/g, (m, i) => blocks[+i]);
+  return t;
+}
+function addMessage(role, text, opts){
+  opts = opts || {};
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  if (role === 'assistant') bubble.innerHTML = renderMd(text);
+  else bubble.textContent = text;
+  div.appendChild(bubble);
+  if (role === 'assistant' && opts.speakable !== false) {
+    const btn = document.createElement('button');
+    btn.className = 'speak-btn';
+    btn.textContent = '🔊';
+    btn.onclick = () => speak(text);
+    div.appendChild(btn);
+  }
+  chatEl.appendChild(div);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return div;
+}
+function addMedia(html){
+  const div = document.createElement('div');
+  div.className = 'msg assistant';
+  div.innerHTML = html;
+  chatEl.appendChild(div);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return div;
+}
+function addFileButton(content, ext){
+  const blob = new Blob([content], {type: 'text/plain'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'syntix.' + ext;
+  a.textContent = '⬇️ Скачать .' + ext;
+  a.className = 'file-btn';
+  const div = document.createElement('div');
+  div.className = 'msg assistant';
+  div.appendChild(a);
+  chatEl.appendChild(div);
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+async function api(path, opts){
+  opts = opts || {};
+  const headers = Object.assign({'Content-Type': 'application/json'}, opts.headers || {});
+  if (initData) headers['X-Telegram-Init-Data'] = initData;
+  if (debugChat) headers['X-Debug-Chat-Id'] = debugChat;
+  const res = await fetch(path, Object.assign({}, opts, {headers}));
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return await res.json();
+  return res;
+}
+async function speak(text){
+  try {
+    const res = await fetch('/api/voice', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData},
+      body: JSON.stringify({text})
+    });
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    new Audio(url).play();
+  } catch (e) {}
+}
+function updateToggles(me){
+  const incBtn = document.getElementById('btn-incognito');
+  incBtn.textContent = me.incognito ? '🕶 Инкогнито: ВКЛ' : '🕶 Инкогнито';
+  statusEl.textContent = (me.mode ? '📖 Подробно' : '⚡ Кратко') + (me.incognito ? ' · 🕶' : '');
+}
+async function init(){
+  const me = await api('/api/me');
+  if (!me.ok) {
+    addMessage('assistant', 'Ошибка авторизации. Открой приложение через Telegram.');
+    return;
+  }
+  document.getElementById('code').textContent = me.code;
+  updateToggles(me);
+  const hist = await api('/api/history');
+  if (hist.ok) {
+    (hist.messages || []).forEach(m => addMessage(m.role, m.text));
+  }
+  if (!(hist.messages || []).length) {
+    addMessage('assistant', 'Привет! Я Syntix. Напиши сообщение или используй кнопки сверху.');
+  }
+}
+async function generateImage(prompt){
+  addMessage('user', '🎨 ' + prompt);
+  const loading = addMessage('assistant', '⏳ Рисую...', {speakable: false});
+  const res = await api('/api/image', {method: 'POST', body: JSON.stringify({prompt})});
+  loading.remove();
+  if (!res.ok) { addMessage('assistant', '⚠️ ' + (res.error || 'ошибка генерации')); return; }
+  addMedia('<img src="' + res.data_uri + '">');
+}
+async function generateVideo(prompt){
+  addMessage('user', '🎬 ' + prompt);
+  addMessage('assistant', '⏳ Генерация видео. Это может занять несколько минут (обычно 1–3 мин), подожди...', {speakable: false});
+  const res = await api('/api/video', {method: 'POST', body: JSON.stringify({prompt})});
+  if (!res.ok) { addMessage('assistant', '⚠️ ' + (res.error || 'ошибка генерации')); return; }
+  addMedia('<video controls playsinline src="' + res.proxy_url + '"></video>');
+}
+async function send(){
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = ''; autoResize();
+  if (/^(картинка|нарисуй)[:\s]/i.test(text)) {
+    generateImage(text.replace(/^(картинка|нарисуй)[:\s]*/i, '').trim());
+    return;
+  }
+  if (/^видео[:\s]/i.test(text)) {
+    generateVideo(text.replace(/^видео[:\s]*/i, '').trim());
+    return;
+  }
+  addMessage('user', text);
+  const loading = addMessage('assistant', '⏳ Думаю...', {speakable: false});
+  const res = await api('/api/ask', {method: 'POST', body: JSON.stringify({text})});
+  loading.remove();
+  if (!res.ok) { addMessage('assistant', '⚠️ ' + (res.error || 'ошибка')); return; }
+  if (res.type === 'video') {
+    generateVideo(res.prompt);
+  } else if (res.type === 'file') {
+    if (res.answer) addMessage('assistant', res.answer);
+    addFileButton(res.content, res.ext);
+  } else {
+    addMessage('assistant', res.answer);
+    if (res.voice) speak(res.answer);
+  }
+}
+function insertTag(tag){
+  input.value = (input.value + ' ' + tag).trim() + ' ';
+  input.focus();
+}
+function autoResize(){
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+}
+document.getElementById('btn-k').onclick = () => insertTag('<k>');
+document.getElementById('btn-n').onclick = () => insertTag('<n>');
+document.getElementById('btn-voice').onclick = () => insertTag('<voice>');
+document.getElementById('btn-img').onclick = () => { input.value = 'картинка: '; input.focus(); };
+document.getElementById('btn-video').onclick = () => { input.value = 'видео: '; input.focus(); };
+document.getElementById('btn-tags').onclick = async () => {
+  const res = await api('/api/tags');
+  if (res.ok) addMessage('assistant', res.text, {speakable: false});
+};
+document.getElementById('btn-clear').onclick = async () => {
+  if (!confirm('Очистить историю этого чата?')) return;
+  const res = await api('/api/clear', {method: 'POST'});
+  if (res.ok) { chatEl.innerHTML = ''; addMessage('assistant', 'История очищена.'); }
+};
+document.getElementById('btn-incognito').onclick = async () => {
+  const res = await api('/api/incognito', {method: 'POST'});
+  if (res.ok) {
+    const me = await api('/api/me');
+    if (me.ok) updateToggles(me);
+  }
+};
+document.getElementById('btn-export').onclick = async () => {
+  const res = await fetch('/api/export', {headers: {'X-Telegram-Init-Data': initData}});
+  if (!res.ok) { addMessage('assistant', '⚠️ Не удалось получить историю'); return; }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'syntix_history.txt'; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+};
+document.getElementById('send').onclick = send;
+input.addEventListener('input', autoResize);
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+init();
+</script>
+</body>
+</html>
